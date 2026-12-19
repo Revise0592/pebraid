@@ -1,0 +1,48 @@
+{
+    "author": "Revise0592",
+    "dependencies": {
+        "@rebble/clay": "^1.1.0"
+    },
+    "keywords": [],
+    "name": "pebraid",
+    "pebble": {
+        "displayName": "PebRAID - UnRAID Companion",
+        "enableMultiJS": true,
+        "manifestVersion": 2,
+        "messageKeys": [
+            "ACTION",
+            "INDEX",
+            "COUNT",
+            "NAME",
+            "STATUS",
+            "RUNNING",
+            "OVERVIEW_TEXT",
+            "ERROR",
+            "SERVER_URL",
+            "API_KEY",
+            "REQUEST_TYPE"
+        ],
+        "projectType": "native",
+        "resources": {
+            "media": []
+        },
+        "sdkVersion": "3",
+        "targetPlatforms": [
+            "aplite",
+            "basalt",
+            "chalk",
+            "diorite",
+            "emery",
+            "gabbro",
+            "flint"
+        ],
+        "usesPermissions": [
+            "LocalNetwork"
+        ],
+        "uuid": "7b93debc-92cc-4d82-b3c3-4e9e7ceb9a61",
+        "watchapp": {
+            "watchface": false
+        }
+    },
+    "version": "1.0.0"
+}
