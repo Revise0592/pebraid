@@ -1,4 +1,4 @@
-// Unraid for Pebble - phone side (PebbleKit JS)
+// PebRAID - phone side (PebbleKit JS)
 // Talks to the Unraid GraphQL API and relays results to the watch.
 
 var Clay = require('@rebble/clay');
@@ -8,10 +8,15 @@ var clay = new Clay(clayConfig, null, { autoHandleEvents: false });
 
 var REQ = { OVERVIEW: 0, DOCKER: 1, VMS: 2, DISKS: 3 };
 var ACT = { STOP: 0, START: 1 };
+var ST = { OFF: 0, OK: 1, WARN: 2, ERR: 3 };
 var MAX_ITEMS = 32;
 var NAME_LEN = 27;
 var STATUS_LEN = 23;
 var SETTINGS_KEY = 'unraid-settings';
+// Disk temperature thresholds (°C). Unraid's own defaults vary per disk type,
+// so these are deliberately loose.
+var DISK_WARN_C = 50;
+var DISK_HOT_C = 60;
 
 // Index -> Unraid ID, so the watch only has to send back a row number.
 var idCache = {};
@@ -32,8 +37,8 @@ function getSettings() {
     try { s = JSON.parse(localStorage.getItem('clay-settings')) || {}; } catch (e2) { s = {}; }
   }
   return {
-    url: (unwrap(s.SERVER_URL) || '').trim(),
-    key: (unwrap(s.API_KEY) || '').trim()
+    url: String(unwrap(s.SERVER_URL) || '').trim(),
+    key: String(unwrap(s.API_KEY) || '').trim()
   };
 }
 
@@ -45,8 +50,8 @@ Pebble.addEventListener('webviewclosed', function (e) {
   if (!e || !e.response) return;
   var raw = clay.getSettings(e.response, false);
   var saved = {
-    SERVER_URL: unwrap(raw.SERVER_URL) || '',
-    API_KEY: unwrap(raw.API_KEY) || ''
+    SERVER_URL: String(unwrap(raw.SERVER_URL) || '').trim(),
+    API_KEY: String(unwrap(raw.API_KEY) || '').trim()
   };
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(saved));
   console.log('Settings saved for ' + saved.SERVER_URL);
@@ -60,6 +65,14 @@ var sending = false;
 function send(msg) {
   queue.push({ msg: msg, tries: 0 });
   pump();
+}
+
+// Drop queued messages for a request type, so a refresh doesn't stack on top of old data.
+function dropQueued(type) {
+  var start = sending ? 1 : 0;
+  for (var i = queue.length - 1; i >= start; i--) {
+    if (queue[i].msg.REQUEST_TYPE === type) queue.splice(i, 1);
+  }
 }
 
 function pump() {
@@ -82,40 +95,45 @@ function pump() {
 }
 
 function sendError(type, text) {
-  send({ REQUEST_TYPE: type, ERROR: String(text).substring(0, 100) });
+  dropQueued(type);
+  send({ REQUEST_TYPE: type, ERROR: String(text).substring(0, 96) });
 }
 
 // ---------- GraphQL ----------
 
+function endpoint(raw) {
+  var url = raw.replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
+  if (!/\/graphql$/.test(url)) url += '/graphql';
+  return url;
+}
+
 function gql(query, variables, cb) {
   var cfg = getSettings();
   if (!cfg.url || !cfg.key) {
-    cb('Set URL and API key in the app settings');
+    cb('Add your server URL and API key in the app settings on your phone');
     return;
   }
-  var url = cfg.url.replace(/\/+$/, '');
-  if (!/\/graphql$/.test(url)) url += '/graphql';
 
   var xhr = new XMLHttpRequest();
-  xhr.open('POST', url, true);
+  xhr.open('POST', endpoint(cfg.url), true);
   xhr.setRequestHeader('Content-Type', 'application/json');
   xhr.setRequestHeader('x-api-key', cfg.key);
   xhr.timeout = 15000;
   xhr.onload = function () {
-    if (xhr.status !== 200) {
-      cb('HTTP ' + xhr.status);
-      return;
-    }
+    if (xhr.status === 401 || xhr.status === 403) { cb('API key was rejected'); return; }
+    if (xhr.status === 404) { cb('No Unraid API at this URL'); return; }
+    if (xhr.status !== 200) { cb('Server replied HTTP ' + xhr.status); return; }
     var body;
-    try { body = JSON.parse(xhr.responseText); } catch (e) { cb('Bad response'); return; }
+    try { body = JSON.parse(xhr.responseText); } catch (e) { cb('Server sent an unreadable reply'); return; }
     if (body.errors && body.errors.length) {
       console.log('GraphQL errors: ' + JSON.stringify(body.errors));
       if (!body.data) { cb(body.errors[0].message); return; }
     }
     cb(null, body.data, body.errors);
   };
-  xhr.onerror = function () { cb('Cannot reach server'); };
-  xhr.ontimeout = function () { cb('Server timed out'); };
+  xhr.onerror = function () { cb("Can't reach the server. Check the URL and that your phone is on the same network"); };
+  xhr.ontimeout = function () { cb('Server took too long to reply'); };
   xhr.send(JSON.stringify({ query: query, variables: variables || {} }));
 }
 
@@ -126,15 +144,22 @@ function cut(s, n) {
   return s.length > n ? s.substring(0, n - 1) + '~' : s;
 }
 
-function tb(kb) {
+// "SHUT_OFF" / "NEVER_RUN" -> "Shut off" / "Never run"
+function sentence(s) {
+  s = String(s || '').replace(/_/g, ' ').toLowerCase();
+  return s.charAt(0).toUpperCase() + s.substring(1);
+}
+
+function size(kb) {
   var bytes = Number(kb) * 1024;
-  if (!isFinite(bytes)) return '?';
-  return (bytes / 1e12).toFixed(1);
+  if (!isFinite(bytes)) return null;
+  if (bytes >= 1e12) return { v: (bytes / 1e12).toFixed(1), u: 'TB' };
+  return { v: Math.round(bytes / 1e9), u: 'GB' };
 }
 
 function uptime(bootIso) {
   var ms = Date.now() - new Date(bootIso).getTime();
-  if (!isFinite(ms) || ms < 0) return '?';
+  if (!isFinite(ms) || ms < 0) return 'Unknown';
   var mins = Math.floor(ms / 60000);
   var d = Math.floor(mins / 1440);
   var h = Math.floor((mins % 1440) / 60);
@@ -142,8 +167,8 @@ function uptime(bootIso) {
   return d > 0 ? (d + 'd ' + h + 'h') : (h + 'h ' + m + 'm');
 }
 
-function pct(v) {
-  return (typeof v === 'number') ? Math.round(v) + '%' : '?';
+function pctInt(v) {
+  return (typeof v === 'number' && isFinite(v)) ? Math.round(v) : -1;
 }
 
 // ---------- Overview ----------
@@ -160,39 +185,45 @@ var OVERVIEW_QUERY =
 function fetchOverview() {
   gql(OVERVIEW_QUERY, null, function (err, data) {
     if (err) { sendError(REQ.OVERVIEW, err); return; }
-    var lines = [];
+    var msg = { REQUEST_TYPE: REQ.OVERVIEW };
     var a = data.array;
+
     if (a) {
-      lines.push('Array: ' + a.state);
+      msg.ARRAY_STATE = sentence(a.state);
+      msg.STATE = a.state === 'STARTED' ? ST.OK : (a.state === 'STOPPED' ? ST.OFF : ST.WARN);
       var k = a.capacity && a.capacity.kilobytes;
-      if (k) {
-        var used = Number(k.used), total = Number(k.total);
-        var p = total > 0 ? Math.round(used / total * 100) + '%' : '?';
-        lines.push('Used ' + tb(k.used) + '/' + tb(k.total) + ' TB (' + p + ')');
+      if (k && Number(k.total) > 0) {
+        var used = size(k.used), total = size(k.total);
+        msg.USED_PCT = Math.round(Number(k.used) / Number(k.total) * 100);
+        msg.CAPACITY = used.u === total.u
+          ? used.v + ' of ' + total.v + ' ' + total.u
+          : used.v + ' ' + used.u + ' of ' + total.v + ' ' + total.u;
+      }
+      var pc = a.parityCheckStatus;
+      if (pc && pc.status) {
+        var ptxt = sentence(pc.status);
+        if (pc.status === 'RUNNING' && typeof pc.progress === 'number') ptxt += ' ' + Math.round(pc.progress) + '%';
+        if (pc.errors) ptxt += ', ' + pc.errors + ' err';
+        msg.PARITY = ptxt;
       }
     }
+
     var mt = data.metrics;
     if (mt) {
-      lines.push('CPU ' + pct(mt.cpu && mt.cpu.percentTotal) +
-                 '  RAM ' + pct(mt.memory && mt.memory.percentTotal));
+      msg.CPU = pctInt(mt.cpu && mt.cpu.percentTotal);
+      msg.RAM = pctInt(mt.memory && mt.memory.percentTotal);
     }
     if (data.info && data.info.os && data.info.os.uptime) {
-      lines.push('Up ' + uptime(data.info.os.uptime));
-    }
-    var pc = a && a.parityCheckStatus;
-    if (pc) {
-      var ptxt = 'Parity: ' + pc.status;
-      if (pc.status === 'RUNNING' && typeof pc.progress === 'number') ptxt += ' ' + pc.progress + '%';
-      if (pc.errors) ptxt += ' (' + pc.errors + ' err)';
-      lines.push(ptxt);
+      msg.UPTIME = uptime(data.info.os.uptime);
     }
     var u = data.notifications && data.notifications.overview && data.notifications.overview.unread;
     if (u) {
-      lines.push('Alerts ' + u.alert + '  Warn ' + u.warning);
+      msg.ALERTS = u.alert || 0;
+      msg.WARNINGS = u.warning || 0;
     }
-    lines.push('');
-    lines.push('SELECT to refresh');
-    send({ REQUEST_TYPE: REQ.OVERVIEW, OVERVIEW_TEXT: lines.join('\n').substring(0, 500) });
+
+    dropQueued(REQ.OVERVIEW);
+    send(msg);
   });
 }
 
@@ -203,6 +234,7 @@ function sendList(type, items) {
   if (idCache[type]) {
     idCache[type] = items.map(function (it) { return it.id; });
   }
+  dropQueued(type);
   send({ REQUEST_TYPE: type, COUNT: items.length });
   items.forEach(function (it, i) {
     send({
@@ -210,14 +242,22 @@ function sendList(type, items) {
       INDEX: i,
       NAME: cut(it.name, NAME_LEN),
       STATUS: cut(it.status, STATUS_LEN),
-      RUNNING: it.running ? 1 : 0
+      STATE: it.state
     });
   });
 }
 
-function byRunningThenName(a, b) {
-  if (a.running !== b.running) return a.running ? -1 : 1;
-  return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1;
+// Running first, then problems, then stopped; alphabetical within each group.
+var SORT_RANK = {};
+SORT_RANK[ST.OK] = 0;
+SORT_RANK[ST.ERR] = 1;
+SORT_RANK[ST.WARN] = 2;
+SORT_RANK[ST.OFF] = 3;
+
+function byStateThenName(a, b) {
+  if (a.state !== b.state) return SORT_RANK[a.state] - SORT_RANK[b.state];
+  var an = a.name.toLowerCase(), bn = b.name.toLowerCase();
+  return an < bn ? -1 : (an > bn ? 1 : 0);
 }
 
 function fetchDocker() {
@@ -227,9 +267,10 @@ function fetchDocker() {
       var list = (data.docker && data.docker.containers) || [];
       var items = list.map(function (c) {
         var name = (c.names && c.names[0]) ? c.names[0].replace(/^\//, '') : '?';
-        return { id: c.id, name: name, status: c.status || c.state, running: c.state === 'RUNNING' };
+        var state = c.state === 'RUNNING' ? ST.OK : (c.state === 'PAUSED' ? ST.WARN : ST.OFF);
+        return { id: c.id, name: name, status: c.status || sentence(c.state), state: state };
       });
-      items.sort(byRunningThenName);
+      items.sort(byStateThenName);
       sendList(REQ.DOCKER, items);
     });
 }
@@ -239,26 +280,34 @@ function fetchVms() {
     if (err) { sendError(REQ.VMS, err); return; }
     var list = (data.vms && data.vms.domains) || [];
     var items = list.map(function (v) {
+      var state = ST.OFF;
+      if (v.state === 'RUNNING') state = ST.OK;
+      else if (v.state === 'PAUSED' || v.state === 'PMSUSPENDED' || v.state === 'IDLE') state = ST.WARN;
+      else if (v.state === 'CRASHED') state = ST.ERR;
       return {
         id: v.id,
         name: v.name || '?',
-        status: String(v.state).toLowerCase(),
-        running: v.state === 'RUNNING'
+        status: v.state === 'SHUTOFF' ? 'Shut off' : sentence(v.state),
+        state: state
       };
     });
-    items.sort(byRunningThenName);
+    items.sort(byStateThenName);
     sendList(REQ.VMS, items);
   });
 }
 
 function diskItem(d) {
-  var temp = (typeof d.temp === 'number') ? d.temp + '\u00B0C' : 'spun down';
+  var spinning = typeof d.temp === 'number';
   var ok = d.status === 'DISK_OK';
-  return {
-    name: d.name || '?',
-    status: ok ? temp : temp + ' ' + String(d.status).replace(/^DISK_/, ''),
-    running: ok
-  };
+  var status = spinning ? d.temp + '°C' : 'Spun down';
+  var state = spinning ? ST.OK : ST.OFF;
+  if (spinning && d.temp >= DISK_WARN_C) state = ST.WARN;
+  if (spinning && d.temp >= DISK_HOT_C) state = ST.ERR;
+  if (!ok) {
+    status += ', ' + sentence(String(d.status).replace(/^DISK_/, '')).toLowerCase();
+    state = ST.ERR;
+  }
+  return { name: d.name || '?', status: status, state: state };
 }
 
 function fetchDisks() {
@@ -267,6 +316,8 @@ function fetchDisks() {
       if (err) { sendError(REQ.DISKS, err); return; }
       var a = data.array || {};
       var all = [].concat(a.parities || [], a.disks || [], a.caches || []);
+      // Empty slots (e.g. an unused second parity) report DISK_NP: not present.
+      all = all.filter(function (d) { return d.status !== 'DISK_NP'; });
       sendList(REQ.DISKS, all.map(diskItem));
     });
 }
@@ -283,7 +334,7 @@ function fetchFor(type) {
 function doAction(type, action, index) {
   var ids = idCache[type];
   var id = ids && ids[index];
-  if (!id) { sendError(type, 'Unknown item, refresh'); return; }
+  if (!id) { sendError(type, 'List is out of date, hold select to refresh'); return; }
   var verb = action === ACT.START ? 'start' : 'stop';
   var mutation;
   if (type === REQ.DOCKER) {
@@ -306,7 +357,7 @@ function doAction(type, action, index) {
 // ---------- Watch -> phone ----------
 
 Pebble.addEventListener('ready', function () {
-  console.log('Unraid PKJS ready');
+  console.log('PebRAID PKJS ready');
 });
 
 Pebble.addEventListener('appmessage', function (e) {
