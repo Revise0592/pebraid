@@ -16,18 +16,23 @@ on:
         default: true
         type: boolean
 
-permissions:
-  contents: write   # push the vX.Y.Z tag after a successful publish
-  id-token: write   # GitHub OIDC token that pebble publish signs in with
+env:
+  APPSTORE_API: https://appstore-api.repebble.com
+  APP_ID: 33b06b01c68f4f4e9dbd3926
 
 concurrency:
   group: appstore-publish
   cancel-in-progress: false
 
 jobs:
-  publish:
+  # Build without id-token, so dependencies can never mint a store token.
+  build:
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -56,19 +61,46 @@ jobs:
         run: |
           npm ci
           pebble build
-          ls -l build/*.pbw
+          cp "$(ls build/*.pbw | head -n1)" app.pbw
+          ls -l app.pbw
 
-      - name: Publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pbw
+          path: app.pbw
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # GitHub OIDC token for the appstore
+      contents: write   # push the vX.Y.Z tag
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pbw
+
+      - name: Upload release
         env:
+          VERSION: ${{ needs.build.outputs.version }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
           MAKE_VISIBLE: ${{ inputs.make_visible }}
         run: |
-          pbw=$(ls build/*.pbw | head -n1)
-          args=(--pbw "$pbw" --non-interactive --release-notes "$RELEASE_NOTES")
-          if [ "$MAKE_VISIBLE" = "true" ]; then args+=(--is-published); fi
-          pebble publish "${args[@]}"
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$APPSTORE_API" | jq -r .value)
+          echo "::add-mask::$TOKEN"
+          curl -sS --fail-with-body -H "Authorization: Bearer $TOKEN" \
+            --form-string "version=$VERSION" \
+            --form-string "releaseNotes=$RELEASE_NOTES" \
+            --form-string "isPublished=$MAKE_VISIBLE" \
+            -F "pbwFile=@app.pbw" \
+            "$APPSTORE_API/api/dashboard/apps/$APP_ID/releases"
 
       - name: Tag release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          git tag "v${{ steps.version.outputs.version }}"
-          git push origin "v${{ steps.version.outputs.version }}"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"
