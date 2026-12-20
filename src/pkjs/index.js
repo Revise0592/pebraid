@@ -68,10 +68,12 @@ function send(msg) {
 }
 
 // Drop queued messages for a request type, so a refresh doesn't stack on top of old data.
+// An action RESULT is never dropped: the watch is waiting on it.
 function dropQueued(type) {
   var start = sending ? 1 : 0;
   for (var i = queue.length - 1; i >= start; i--) {
-    if (queue[i].msg.REQUEST_TYPE === type) queue.splice(i, 1);
+    var m = queue[i].msg;
+    if (m.REQUEST_TYPE === type && !m.hasOwnProperty('RESULT')) queue.splice(i, 1);
   }
 }
 
@@ -97,6 +99,11 @@ function pump() {
 function sendError(type, text) {
   dropQueued(type);
   send({ REQUEST_TYPE: type, ERROR: String(text).substring(0, 96) });
+}
+
+// A start/stop failed. RESULT marks it as the answer to the action, not to a list load.
+function sendActionError(type, text) {
+  send({ REQUEST_TYPE: type, RESULT: 0, ERROR: String(text).substring(0, 60) });
 }
 
 // ---------- GraphQL ----------
@@ -334,7 +341,7 @@ function fetchFor(type) {
 function doAction(type, action, index) {
   var ids = idCache[type];
   var id = ids && ids[index];
-  if (!id) { sendError(type, 'List is out of date, hold select to refresh'); return; }
+  if (!id) { sendActionError(type, 'List is out of date, hold select to refresh'); return; }
   var verb = action === ACT.START ? 'start' : 'stop';
   var mutation;
   if (type === REQ.DOCKER) {
@@ -344,14 +351,70 @@ function doAction(type, action, index) {
   } else {
     return;
   }
+  var token = ++actionToken;
   gql(mutation, { id: id }, function (err, data, errors) {
     if (err || (errors && errors.length)) {
-      sendError(type, err || errors[0].message);
+      sendActionError(type, err || errors[0].message);
       return;
     }
-    // Give Unraid a moment, then refresh the list.
-    setTimeout(function () { fetchFor(type); }, 1500);
+    waitForState(token, type, action, id, Date.now() + ACTION_TIMEOUT_MS[type]);
   });
+}
+
+// ---------- Waiting for a start/stop to finish ----------
+
+// A VM shuts down gracefully (ACPI), so it can take a while; containers are quicker.
+var ACTION_TIMEOUT_MS = {};
+ACTION_TIMEOUT_MS[REQ.DOCKER] = 45000;
+ACTION_TIMEOUT_MS[REQ.VMS] = 90000;
+var POLL_MS = 2000;
+var actionToken = 0;   // a newer action makes an older wait give up quietly
+
+function stateQuery(type) {
+  return type === REQ.DOCKER
+    ? 'query { docker { containers(skipCache: true) { id state } } }'
+    : 'query { vms { domains { id state } } }';
+}
+
+function findState(type, data, id) {
+  var list = type === REQ.DOCKER
+    ? (data.docker && data.docker.containers) || []
+    : (data.vms && data.vms.domains) || [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].id === id) return list[i].state;
+  }
+  return null;
+}
+
+function reachedTarget(type, action, state) {
+  if (!state) return false;
+  if (action === ACT.START) return state === 'RUNNING';
+  if (type === REQ.DOCKER) return state !== 'RUNNING' && state !== 'PAUSED';
+  return state === 'SHUTOFF' || state === 'CRASHED';
+}
+
+function finishAction(type, ok) {
+  // RESULT goes first so the watch can play its animation, then the fresh list.
+  send({ REQUEST_TYPE: type, RESULT: ok ? 1 : 0 });
+  fetchFor(type);
+}
+
+function waitForState(token, type, action, id, deadline) {
+  if (token !== actionToken) return;
+  setTimeout(function () {
+    if (token !== actionToken) return;
+    gql(stateQuery(type), null, function (err, data) {
+      if (token !== actionToken) return;
+      // A failed poll is not fatal: keep trying until the deadline.
+      if (!err && reachedTarget(type, action, findState(type, data, id))) {
+        finishAction(type, true);
+      } else if (Date.now() >= deadline) {
+        finishAction(type, false);
+      } else {
+        waitForState(token, type, action, id, deadline);
+      }
+    });
+  }, POLL_MS);
 }
 
 // ---------- Watch -> phone ----------

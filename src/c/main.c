@@ -90,6 +90,20 @@ static Window *s_confirm_window;
 static Layer *s_confirm_layer;
 static int s_confirm_index = -1;
 
+// Start/stop progress
+enum { PG_WORKING, PG_DONE, PG_SLOW, PG_FAILED };
+static Window *s_pg_window;
+static Layer *s_pg_layer;
+static Animation *s_spin_anim;     // looping spinner while waiting
+static Animation *s_finish_anim;   // one-shot: disc fills, then the mark draws in
+static AppTimer *s_pg_timer;       // auto-close after success, or give up waiting
+static struct {
+  int state, type, action;
+  char name[NAME_LEN];
+  char error[64];
+  AnimationProgress spin, finish;
+} s_pg;
+
 // Outgoing request, kept so it can be retried
 static struct {
   int type, action, index, tries;
@@ -194,6 +208,302 @@ static void overview_redraw(void) {
   if (s_overview_layer) layer_mark_dirty(s_overview_layer);
 }
 
+// ---------- Progress window (start/stop) ----------
+// A spinner runs until the phone says the container or VM really changed state.
+// Then a disc fills in and a check mark draws itself (or a cross, or "..." if it is slow).
+
+#define PG_SPIN_MS     1000
+#define PG_FINISH_MS   650
+#define PG_CLOSE_MS    1500
+#define PG_GIVE_UP_MS  120000   // the phone gives up sooner; this covers a lost phone
+#define PG_R           PBL_IF_ROUND_ELSE(30, (PBL_DISPLAY_HEIGHT > 200 ? 34 : 28))
+#define PG_THICK       5
+#define A_MAX          ANIMATION_NORMALIZED_MAX
+
+// Progress of `t` through the window [from, to], as 0..A_MAX.
+static int32_t pg_span(int32_t t, int32_t from, int32_t to) {
+  if (t <= from) return 0;
+  if (t >= to) return A_MAX;
+  return (int32_t)((int64_t)(t - from) * A_MAX / (to - from));
+}
+
+static void draw_partial_line(GContext *ctx, GPoint a, GPoint b, int32_t t) {
+  if (t <= 0) return;
+  GPoint e = GPoint(a.x + (b.x - a.x) * t / A_MAX, a.y + (b.y - a.y) * t / A_MAX);
+  graphics_draw_line(ctx, a, e);
+}
+
+// A thick arc. fill_radial wants start < end within one turn, so split any wrap.
+static void fill_arc(GContext *ctx, GRect r, int32_t start, int32_t end) {
+  int32_t len = end - start;
+  start %= TRIG_MAX_ANGLE;
+  if (start < 0) start += TRIG_MAX_ANGLE;
+  end = start + len;
+  if (end <= TRIG_MAX_ANGLE) {
+    graphics_fill_radial(ctx, r, GOvalScaleModeFitCircle, PG_THICK, start, end);
+  } else {
+    graphics_fill_radial(ctx, r, GOvalScaleModeFitCircle, PG_THICK, start, TRIG_MAX_ANGLE);
+    graphics_fill_radial(ctx, r, GOvalScaleModeFitCircle, PG_THICK, 0, end - TRIG_MAX_ANGLE);
+  }
+}
+
+static GColor pg_color(void) {
+#ifdef PBL_COLOR
+  switch (s_pg.state) {
+    case PG_DONE:   return GColorMalachite;
+    case PG_SLOW:   return GColorChromeYellow;
+    case PG_FAILED: return GColorRed;
+  }
+#endif
+  return GColorWhite;
+}
+
+// Power symbol for stop, play triangle for start.
+static void pg_draw_glyph(GContext *ctx, GPoint c, int r) {
+  int g = r * 2 / 5;
+  graphics_context_set_stroke_color(ctx, C_TEXT);
+  graphics_context_set_fill_color(ctx, C_TEXT);
+  graphics_context_set_stroke_width(ctx, 3);
+  if (s_pg.action == ACT_STOP) {
+    GRect box = GRect(c.x - g, c.y - g + 2, 2 * g + 1, 2 * g + 1);
+    graphics_draw_arc(ctx, box, GOvalScaleModeFitCircle, DEG_TO_TRIGANGLE(40), DEG_TO_TRIGANGLE(320));
+    graphics_draw_line(ctx, GPoint(c.x, c.y - g - 2), GPoint(c.x, c.y));
+  } else {
+    int dx = g / 5;  // nudge right so the triangle looks centred
+    GPoint pts[3] = {
+      GPoint(c.x - g * 2 / 3 + dx, c.y - g),
+      GPoint(c.x - g * 2 / 3 + dx, c.y + g),
+      GPoint(c.x + g + dx, c.y),
+    };
+    GPathInfo info = { .num_points = 3, .points = pts };
+    GPath *path = gpath_create(&info);
+    gpath_draw_filled(ctx, path);
+    gpath_destroy(path);
+  }
+}
+
+// The mark inside the finished disc, drawn in as `t` goes 0..A_MAX.
+static void pg_draw_mark(GContext *ctx, GPoint c, int r, int32_t t) {
+  GColor ink = GColorBlack;
+#ifdef PBL_COLOR
+  if (s_pg.state == PG_FAILED) ink = GColorWhite;
+#endif
+  graphics_context_set_stroke_color(ctx, ink);
+  graphics_context_set_fill_color(ctx, ink);
+  graphics_context_set_stroke_width(ctx, r > 30 ? 5 : 4);
+
+  if (s_pg.state == PG_DONE) {
+    GPoint a = GPoint(c.x - r * 2 / 5, c.y + r / 20);
+    GPoint m = GPoint(c.x - r / 8, c.y + r * 3 / 10);
+    GPoint e = GPoint(c.x + r * 2 / 5, c.y - r / 4);
+    draw_partial_line(ctx, a, m, pg_span(t, 0, A_MAX / 3));
+    draw_partial_line(ctx, m, e, pg_span(t, A_MAX / 3, A_MAX));
+  } else if (s_pg.state == PG_FAILED) {
+    int d = r * 3 / 10;
+    draw_partial_line(ctx, GPoint(c.x - d, c.y - d), GPoint(c.x + d, c.y + d), pg_span(t, 0, A_MAX / 2));
+    draw_partial_line(ctx, GPoint(c.x + d, c.y - d), GPoint(c.x - d, c.y + d), pg_span(t, A_MAX / 2, A_MAX));
+  } else {
+    int gap = r / 3;
+    for (int i = 0; i < 3; i++) {
+      if (t > A_MAX / 4 * i) graphics_fill_circle(ctx, GPoint(c.x + (i - 1) * gap, c.y), 3);
+    }
+  }
+}
+
+static void pg_update(Layer *layer, GContext *ctx) {
+  GRect b = layer_get_bounds(layer);
+  graphics_context_set_fill_color(ctx, C_BG);
+  graphics_fill_rect(ctx, b, 0, GCornerNone);
+
+  int r = PG_R;
+  GPoint c = GPoint(b.size.w / 2, b.size.h / 2 - PBL_IF_ROUND_ELSE(20, 26));
+  GRect ring = GRect(c.x - r, c.y - r, 2 * r + 1, 2 * r + 1);
+  bool stop = s_pg.action == ACT_STOP;
+
+#ifdef PBL_COLOR
+  graphics_context_set_fill_color(ctx, C_TRACK);
+  fill_arc(ctx, ring, 0, TRIG_MAX_ANGLE);
+#endif
+
+  if (s_pg.state == PG_WORKING) {
+    // One turn per loop; the arc breathes between ~50 and ~250 degrees as it goes.
+    int32_t head = (int32_t)((int64_t)TRIG_MAX_ANGLE * s_pg.spin / A_MAX);
+    int32_t sweep = DEG_TO_TRIGANGLE(150) + DEG_TO_TRIGANGLE(100) * sin_lookup(head) / TRIG_MAX_RATIO;
+    graphics_context_set_fill_color(ctx, C_ACCENT);
+    fill_arc(ctx, ring, head, head + sweep);
+    pg_draw_glyph(ctx, c, r);
+  } else {
+    // First half: the disc grows out from the centre. Second half: the mark draws in.
+    int32_t f = s_pg.finish;
+    graphics_context_set_fill_color(ctx, pg_color());
+    graphics_fill_circle(ctx, c, r * pg_span(f, 0, A_MAX / 2) / A_MAX);
+    pg_draw_mark(ctx, c, r, pg_span(f, A_MAX / 2, A_MAX));
+  }
+
+  const char *title, *sub = s_pg.name, *footer = NULL;
+  switch (s_pg.state) {
+    case PG_WORKING:
+      title = stop ? "Stopping" : "Starting";
+      footer = "Back to hide";
+      break;
+    case PG_DONE:
+      title = stop ? "Stopped" : "Started";
+      break;
+    case PG_SLOW:
+      title = "Still going";
+      footer = stop ? "Not stopped yet" : "Not running yet";
+      break;
+    default:
+      title = stop ? "Couldn't stop" : "Couldn't start";
+      sub = s_pg.error;
+      break;
+  }
+
+  int ty = c.y + r + 6;
+  int tx = PBL_IF_ROUND_ELSE(16, 4);
+  int tw = b.size.w - 2 * tx;
+  draw_text(ctx, title, s_f24b, GRect(tx, ty, tw, 30), GTextAlignmentCenter, C_TEXT);
+  bool long_sub = s_pg.state == PG_FAILED;
+  draw_text(ctx, sub, s_f18, GRect(tx + 4, ty + 28, tw - 8, long_sub ? 44 : 22), GTextAlignmentCenter, C_TEXT2);
+  if (footer) {
+    draw_text(ctx, footer, s_f14, GRect(tx, b.size.h - PBL_IF_ROUND_ELSE(30, 22), tw, 20),
+              GTextAlignmentCenter, C_TEXT2);
+  }
+}
+
+static void pg_redraw(void) {
+  if (s_pg_layer) layer_mark_dirty(s_pg_layer);
+}
+
+static void spin_update(Animation *anim, const AnimationProgress p) {
+  s_pg.spin = p;
+  pg_redraw();
+}
+
+static void finish_update(Animation *anim, const AnimationProgress p) {
+  s_pg.finish = p;
+  pg_redraw();
+}
+
+static const AnimationImplementation s_spin_impl = { .update = spin_update };
+static const AnimationImplementation s_finish_impl = { .update = finish_update };
+
+static void pg_close(void *unused) {
+  s_pg_timer = NULL;
+  window_stack_remove(s_pg_window, true);
+}
+
+static void spin_stopped(Animation *anim, bool finished, void *context) {
+  if (anim == s_spin_anim) s_spin_anim = NULL;
+}
+
+static void finish_stopped(Animation *anim, bool finished, void *context) {
+  if (anim == s_finish_anim) s_finish_anim = NULL;
+  if (finished && s_pg.state == PG_DONE && !s_pg_timer) {
+    s_pg_timer = app_timer_register(PG_CLOSE_MS, pg_close, NULL);
+  }
+}
+
+static void pg_start_spin(void) {
+  s_spin_anim = animation_create();
+  animation_set_implementation(s_spin_anim, &s_spin_impl);
+  animation_set_duration(s_spin_anim, PG_SPIN_MS);
+  animation_set_curve(s_spin_anim, AnimationCurveLinear);
+  animation_set_play_count(s_spin_anim, ANIMATION_PLAY_COUNT_INFINITE);
+  animation_set_handlers(s_spin_anim, (AnimationHandlers) { .stopped = spin_stopped }, NULL);
+  animation_schedule(s_spin_anim);
+}
+
+static void pg_start_finish(void) {
+  s_pg.finish = 0;
+  s_finish_anim = animation_create();
+  animation_set_implementation(s_finish_anim, &s_finish_impl);
+  animation_set_duration(s_finish_anim, PG_FINISH_MS);
+  animation_set_curve(s_finish_anim, AnimationCurveEaseOut);
+  animation_set_handlers(s_finish_anim, (AnimationHandlers) { .stopped = finish_stopped }, NULL);
+  animation_schedule(s_finish_anim);
+}
+
+static void pg_stop_anims(void) {
+  // Unscheduling destroys the animation (SDK 3); the stopped handlers clear the pointers.
+  if (s_spin_anim) animation_unschedule(s_spin_anim);
+  if (s_finish_anim) animation_unschedule(s_finish_anim);
+  s_spin_anim = NULL;
+  s_finish_anim = NULL;
+}
+
+static void pg_cancel_timer(void) {
+  if (s_pg_timer) {
+    app_timer_cancel(s_pg_timer);
+    s_pg_timer = NULL;
+  }
+}
+
+static void pg_finish(int state, const char *error) {
+  if (s_pg.state != PG_WORKING) return;
+  pg_cancel_timer();
+  s_pg.state = state;
+  snprintf(s_pg.error, sizeof(s_pg.error), "%s", error ? error : "");
+  if (state == PG_FAILED) vibes_double_pulse();
+  else vibes_short_pulse();
+  if (!s_pg_layer) return;  // hidden with Back: the vibration is the news
+  pg_stop_anims();
+  pg_start_finish();
+}
+
+// The phone answered an action: it finished, timed out (still going), or failed.
+static void handle_action_result(int type, bool ok, const char *error) {
+  if (s_pg.state != PG_WORKING || type != s_pg.type) return;
+  s_action_pending = false;
+  if (type == s_list_type) {
+    snprintf(s_list_note, sizeof(s_list_note), "%s", error ? "Failed" : "");
+    list_refresh_ui();
+  }
+  pg_finish(error ? PG_FAILED : (ok ? PG_DONE : PG_SLOW), error);
+}
+
+static void pg_give_up(void *unused) {
+  s_pg_timer = NULL;
+  handle_action_result(s_pg.type, false, "No reply from your phone");
+}
+
+static void pg_start(int type, int action, const char *name) {
+  pg_cancel_timer();
+  s_pg.state = PG_WORKING;
+  s_pg.type = type;
+  s_pg.action = action;
+  s_pg.spin = 0;
+  s_pg.finish = 0;
+  s_pg.error[0] = '\0';
+  snprintf(s_pg.name, sizeof(s_pg.name), "%s", name);
+  s_pg_timer = app_timer_register(PG_GIVE_UP_MS, pg_give_up, NULL);
+  window_stack_push(s_pg_window, true);
+}
+
+static void pg_dismiss(ClickRecognizerRef recognizer, void *context) {
+  if (s_pg.state != PG_WORKING) window_stack_pop(true);
+}
+
+static void pg_click_config(void *context) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, pg_dismiss);
+}
+
+static void pg_window_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  s_pg_layer = layer_create(layer_get_bounds(root));
+  layer_set_update_proc(s_pg_layer, pg_update);
+  layer_add_child(root, s_pg_layer);
+  if (s_pg.state == PG_WORKING) pg_start_spin();
+}
+
+static void pg_window_unload(Window *window) {
+  pg_stop_anims();
+  // Keep the give-up timer if still waiting; drop the auto-close timer otherwise.
+  if (s_pg.state != PG_WORKING) pg_cancel_timer();
+  layer_destroy(s_pg_layer);
+  s_pg_layer = NULL;
+}
+
 static void show_request_error(int type, const char *msg) {
   if (type == REQ_OVERVIEW) {
     s_ov_loading = false;
@@ -219,7 +529,8 @@ static void schedule_retry(const char *give_up_msg) {
   s_req.tries++;
   if (s_req.tries >= MAX_TRIES) {
     s_req.active = false;
-    show_request_error(s_req.type, give_up_msg);
+    if (s_req.action >= 0) handle_action_result(s_req.type, false, give_up_msg);
+    else show_request_error(s_req.type, give_up_msg);
     return;
   }
   s_retry_timer = app_timer_register(RETRY_MS, try_send, NULL);
@@ -298,6 +609,11 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   int type = (int)type_t->value->int32;
 
   Tuple *err_t = dict_find(iter, MESSAGE_KEY_ERROR);
+  Tuple *result_t = dict_find(iter, MESSAGE_KEY_RESULT);
+  if (result_t) {
+    handle_action_result(type, result_t->value->int32 != 0, err_t ? err_t->value->cstring : NULL);
+    return;
+  }
   if (err_t) {
     show_request_error(type, err_t->value->cstring);
     return;
@@ -400,6 +716,10 @@ static void confirm_select(ClickRecognizerRef recognizer, void *context) {
     s_action_pending = true;
     send_request(s_list_type, action, s_confirm_index);
     list_refresh_ui();
+    // Slide the progress screen in, and take the confirm screen out from under it.
+    pg_start(s_list_type, action, s_items[s_confirm_index].name);
+    window_stack_remove(s_confirm_window, false);
+    return;
   }
   window_stack_pop(true);
 }
@@ -785,11 +1105,14 @@ static void init(void) {
   s_list_window = make_window(list_window_load, list_window_unload);
   s_confirm_window = make_window(confirm_window_load, confirm_window_unload);
   window_set_click_config_provider(s_confirm_window, confirm_click_config);
+  s_pg_window = make_window(pg_window_load, pg_window_unload);
+  window_set_click_config_provider(s_pg_window, pg_click_config);
 
   window_stack_push(s_main_window, true);
 }
 
 static void deinit(void) {
+  window_destroy(s_pg_window);
   window_destroy(s_confirm_window);
   window_destroy(s_list_window);
   window_destroy(s_overview_window);

@@ -28,7 +28,8 @@
             "ALERTS",
             "WARNINGS",
             "SERVER_URL",
-            "API_KEY"
+            "API_KEY",
+            "RESULT"
         ],
         "projectType": "native",
         "resources": {
@@ -59,5 +60,5 @@
             "watchface": false
         }
     },
-    "version": "1.0.1"
+    "version": "1.0.2"
 }
