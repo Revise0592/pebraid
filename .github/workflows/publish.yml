@@ -1,0 +1,74 @@
+name: Publish to Pebble Appstore
+
+# Run by hand from the Actions tab, on main. The appstore trusts this
+# workflow file on this branch only (see the dashboard's
+# "Publish from GitHub Actions" settings).
+on:
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: Release notes shown in the appstore
+        required: true
+        type: string
+      make_visible:
+        description: Make the release visible straight away (otherwise upload as a draft)
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write   # push the vX.Y.Z tag after a successful publish
+  id-token: write   # GitHub OIDC token that pebble publish signs in with
+
+concurrency:
+  group: appstore-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        run: |
+          v=$(node -p "require('./package.json').version")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null; then
+            echo "::error::Tag v$v already exists. Bump \"version\" in package.json first."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install pebble tool and SDK
+        run: |
+          uv tool install pebble-tool
+          pebble sdk install 4.44
+
+      - name: Build
+        run: |
+          npm ci
+          pebble build
+          ls -l build/*.pbw
+
+      - name: Publish
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          MAKE_VISIBLE: ${{ inputs.make_visible }}
+        run: |
+          pbw=$(ls build/*.pbw | head -n1)
+          args=(--pbw "$pbw" --non-interactive --release-notes "$RELEASE_NOTES")
+          if [ "$MAKE_VISIBLE" = "true" ]; then args+=(--is-published); fi
+          pebble publish "${args[@]}"
+
+      - name: Tag release
+        run: |
+          git tag "v${{ steps.version.outputs.version }}"
+          git push origin "v${{ steps.version.outputs.version }}"
