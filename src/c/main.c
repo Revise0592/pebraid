@@ -1,4 +1,4 @@
-// PebRAID - watch side
+// WatchRAID - watch side
 // Main menu -> Overview / Docker / VMs / Disks
 // Overview: SELECT refreshes (it also refreshes itself every minute).
 // Lists: SELECT on a container or VM to start/stop it, hold SELECT to refresh.

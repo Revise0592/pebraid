@@ -2,11 +2,11 @@
 module.exports = [
   {
     type: 'heading',
-    defaultValue: 'PebRAID'
+    defaultValue: 'WatchRAID'
   },
   {
     type: 'text',
-    defaultValue: 'Connect PebRAID to your Unraid server. Your phone talks to the server directly, ' +
+    defaultValue: 'Connect WatchRAID to your Unraid server. Your phone talks to the server directly, ' +
       'so it needs to be on the same network or a VPN. The API key stays on your phone.'
   },
   {

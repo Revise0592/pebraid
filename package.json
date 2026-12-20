@@ -4,9 +4,9 @@
         "@rebble/clay": "^1.1.0"
     },
     "keywords": [],
-    "name": "pebraid",
+    "name": "watchraid",
     "pebble": {
-        "displayName": "PebRAID",
+        "displayName": "WatchRAID",
         "enableMultiJS": true,
         "manifestVersion": 2,
         "messageKeys": [

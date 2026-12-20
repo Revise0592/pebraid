@@ -1,4 +1,4 @@
-# PebRAID
+# WatchRAID
 
 An Unraid companion for Pebble. Check your array, CPU and memory from your wrist, see which containers, VMs and disks are up, and start or stop containers and VMs.
 
@@ -39,8 +39,8 @@ When a start or stop finishes, the watch vibrates once and the list updates.
 ## Setup
 
 1. **Create an API key.** In Unraid, go to **Settings > Management Access > API Keys** and create a key. Give it read access. If you want to start and stop containers and VMs from the watch, also give it Docker and VM control.
-2. **Install PebRAID** on the watch (see [Install on your watch](#install-on-your-watch)).
-3. **Open the settings.** In the Pebble app, open PebRAID's settings (the gear icon) and enter:
+2. **Install WatchRAID** on the watch (see [Install on your watch](#install-on-your-watch)).
+3. **Open the settings.** In the Pebble app, open WatchRAID's settings (the gear icon) and enter:
    - **Server URL**, for example `http://192.168.1.10`. You don't need to add `/graphql`, the app adds it.
    - **API key**, the key from step 1.
 
@@ -86,7 +86,7 @@ npm install
 pebble build
 ```
 
-The watch app is written to `build/pebraid.pbw`.
+The watch app is written to `build/` as a `.pbw` file, named after the project folder.
 
 ### Run in the emulator
 
@@ -122,6 +122,8 @@ pebble logs --phone 192.168.1.42
 src/c/main.c        Watch app: menus, Overview dashboard, lists, confirm screen
 src/pkjs/index.js   Phone side: calls the Unraid GraphQL API and sends results to the watch
 src/pkjs/config.js  Settings page (Clay): server URL and API key
+resources/images/   App icon shown in the watch's launcher (25×25)
+store/              Appstore icons (80×80 and 144×144)
 ```
 
 - The phone sends GraphQL requests to `<server>/graphql` with an `x-api-key` header, and sends the results to the watch as AppMessages, one at a time.
@@ -132,9 +134,15 @@ src/pkjs/config.js  Settings page (Clay): server URL and API key
 
 | Message | What to check |
 |---------|---------------|
-| Add your server URL and API key… | Open PebRAID's settings in the Pebble app and save them |
+| Add your server URL and API key… | Open WatchRAID's settings in the Pebble app and save them |
 | Can't reach the server… | The URL is wrong, or the phone isn't on the same network or VPN. Using HTTPS? See the note in [Setup](#setup) |
 | API key was rejected | The key was deleted, or it doesn't have the permissions it needs |
 | No Unraid API at this URL | The server doesn't have the Unraid API. Update to Unraid 7.2 or later, or install Unraid Connect |
 | Phone not connected | The watch can't reach the Pebble app. Check Bluetooth, and that the Pebble app is running |
 | List is out of date… | The list changed since you opened it. Hold select to refresh |
+
+## Credits
+
+The computer tower icon is by [Freepik](https://www.freepik.com) from [Flaticon](https://www.flaticon.com/free-icon/computer-tower_1451574).
+
+Unraid is a trademark of Lime Technology, Inc. WatchRAID is not affiliated with or endorsed by Lime Technology.

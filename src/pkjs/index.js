@@ -1,4 +1,4 @@
-// PebRAID - phone side (PebbleKit JS)
+// WatchRAID - phone side (PebbleKit JS)
 // Talks to the Unraid GraphQL API and relays results to the watch.
 
 var Clay = require('@rebble/clay');
@@ -357,7 +357,7 @@ function doAction(type, action, index) {
 // ---------- Watch -> phone ----------
 
 Pebble.addEventListener('ready', function () {
-  console.log('PebRAID PKJS ready');
+  console.log('WatchRAID PKJS ready');
 });
 
 Pebble.addEventListener('appmessage', function (e) {
